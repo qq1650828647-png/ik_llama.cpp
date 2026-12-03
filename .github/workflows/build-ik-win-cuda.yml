@@ -12,7 +12,7 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 120
+    timeout-minutes: 180
 
     steps:
       - name: Checkout
@@ -26,26 +26,43 @@ jobs:
           Write-Output "=== Visual Studio ==="
           $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
           if (Test-Path $vswhere) { & $vswhere -latest -products * -property installationVersion }
-          Write-Output "=== CUDA dirs ==="
+          Write-Output "=== CUDA before install ==="
+          if (Test-Path "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA") {
+            Get-ChildItem "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA" | Select-Object -ExpandProperty Name
+          } else { Write-Output "not present" }
+
+      - name: Install CUDA toolkit
+        shell: pwsh
+        run: |
           $root = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA"
-          if (Test-Path $root) { Get-ChildItem $root -Directory | Select-Object -ExpandProperty Name } else { Write-Output "no CUDA dir" }
-          Write-Output "=== nvcc ==="
-          $nv = Get-ChildItem $root -Recurse -Filter nvcc.exe -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($nv) { & $nv.FullName --version } else { Write-Output "nvcc not found" }
+          if (Test-Path $root) {
+            Write-Output "CUDA already present, skip install."
+            exit 0
+          }
+          $versions = @('12.8.0', '12.8.1', '12.9.0', '12.9.1')
+          foreach ($v in $versions) {
+            Write-Output ">>> trying choco cuda $v"
+            choco install cuda --version=$v -y --no-progress --ignore-checksums
+            if (Test-Path $root) {
+              Write-Output ">>> installed $v"
+              break
+            }
+            Write-Output ">>> $v failed, next candidate"
+          }
+          if (-not (Test-Path $root)) { throw "All choco cuda candidates failed. Check the log above for choco output." }
 
       - name: Locate CUDA and check version
         shell: pwsh
         run: |
           $root = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA"
-          if (-not (Test-Path $root)) { throw "Runner has no CUDA toolkit. Need manual install." }
           $dir = Get-ChildItem $root -Directory | Sort-Object { [version]($_.Name -replace '^v','') } -Descending | Select-Object -First 1
           $ver = [version]($dir.Name -replace '^v','')
           Write-Output "selected: $($dir.FullName) ($ver)"
-          if ($ver -lt [version]"12.8") {
-            throw "CUDA $ver is too old for sm_120. Need >= 12.8 (RTX 50 series)."
-          }
+          $nv = Join-Path $dir.FullName "bin\nvcc.exe"
+          if (Test-Path $nv) { & $nv --version }
+          if ($ver -lt [version]"12.8") { throw "CUDA $ver is too old for sm_120 (RTX 50 series needs >= 12.8)" }
           "CUDA_PATH=$($dir.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "$($dir.FullName)\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          Join-Path $dir.FullName "bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
       - name: Setup MSVC
         uses: ilammy/msvc-dev-cmd@v1
