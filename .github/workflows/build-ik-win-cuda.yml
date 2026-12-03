@@ -93,16 +93,47 @@ jobs:
             '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded',
             '-DCMAKE_CUDA_ARCHITECTURES=120',
             '-DCMAKE_BUILD_TYPE=Release',
-            '-DCMAKE_CUDA_FLAGS=-Xcompiler /bigobj -Xcudafe --diag_suppress=177,186'
+            '-DCMAKE_CUDA_FLAGS=-Xcompiler /bigobj'
           )
+
+          $ninja = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022\*\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($ninja) { $env:PATH = $ninja.DirectoryName + ';' + $env:PATH }
+
           if ($env:USE_VS_GEN -eq 'true') {
-            Write-Output ">>> generator: Visual Studio 17 2022"
-            cmake -B build -G "Visual Studio 17 2022" -A x64 @common
+            Write-Output ">>> attempt 1: Visual Studio 17 2022"
+            $a1 = @('-B','build','-G','Visual Studio 17 2022','-A','x64') + $common
+            & cmake @a1 2>&1 | Tee-Object -FilePath configure.log
+            $rc = $LASTEXITCODE
+            if ($rc -ne 0) {
+              Write-Output "=========== CONFIGURE FAILURE (VS generator) ==========="
+              Get-Content configure.log -Tail 50
+              Write-Output "======================================================"
+              Write-Output ">>> attempt 2: retry with Ninja"
+              Remove-Item build -Recurse -Force -ErrorAction SilentlyContinue
+              $rest = $common | Where-Object { $_ -notlike '-DCMAKE_CUDA_FLAGS*' }
+              $a2 = @('-B','build','-G','Ninja','-DCMAKE_CUDA_FLAGS=-Xcompiler /bigobj -allow-unsupported-compiler') + $rest
+              & cmake @a2 2>&1 | Tee-Object -FilePath configure2.log
+              $rc = $LASTEXITCODE
+              if ($rc -ne 0) {
+                Write-Output "=========== CONFIGURE FAILURE (Ninja) ==========="
+                Get-Content configure2.log -Tail 60
+                Write-Output "================================================"
+                throw "Configure failed with both generators"
+              }
+              "USE_VS_GEN=false" | Out-File -FilePath $env:GITHUB_ENV -Append
+            }
           } else {
-            Write-Output ">>> generator: Ninja"
-            cmake -B build -G Ninja @common
+            Write-Output ">>> attempt 1: Ninja"
+            $a1 = @('-B','build','-G','Ninja') + $common
+            & cmake @a1 2>&1 | Tee-Object -FilePath configure.log
+            if ($LASTEXITCODE -ne 0) {
+              Write-Output "=========== CONFIGURE FAILURE (Ninja) ==========="
+              Get-Content configure.log -Tail 60
+              Write-Output "================================================"
+              throw "Configure failed: $LASTEXITCODE"
+            }
           }
-          if ($LASTEXITCODE -ne 0) { throw "Configure failed: $LASTEXITCODE" }
+          Write-Output ">>> configure OK"
 
       - name: Build
         shell: pwsh
