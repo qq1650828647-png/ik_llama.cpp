@@ -12,7 +12,7 @@ permissions:
 jobs:
   build:
     runs-on: windows-2022
-    timeout-minutes: 180
+    timeout-minutes: 300
 
     steps:
       - name: Checkout
@@ -23,37 +23,41 @@ jobs:
         run: |
           Write-Output "=== OS ==="
           (Get-CimInstance Win32_OperatingSystem).Caption
-          Write-Output "=== Visual Studio ==="
-          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
-          if (Test-Path $vswhere) {
-            & $vswhere -latest -products * -property installationPath
-            & $vswhere -latest -products * -property installationVersion
-          } else { Write-Output "vswhere missing" }
-          Write-Output "=== CUDA before install ==="
-          if (Test-Path "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA") {
-            Get-ChildItem "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA" | Select-Object -ExpandProperty Name
-          } else { Write-Output "not present" }
+          Write-Output "=== CPU / RAM ==="
+          Write-Output ("cores=" + $env:NUMBER_OF_PROCESSORS + " ram_gb=" + [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory/1GB,1))
           Write-Output "=== free space ==="
           Get-PSDrive C | Select-Object @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}
+
+      - name: Expand pagefile to 20 GB
+        shell: pwsh
+        run: |
+          $cs = Get-CimInstance Win32_ComputerSystem
+          Write-Output ("auto_managed=" + $cs.AutomaticManagedPagefile)
+          if ($cs.AutomaticManagedPagefile) {
+            Set-CimInstance -InputObject $cs -Property @{AutomaticManagedPagefile = $false}
+          }
+          $pf = Get-CimInstance Win32_PageFileSetting -Filter "Name='C:\\pagefile.sys'" -ErrorAction SilentlyContinue
+          if ($pf) {
+            Set-CimInstance -InputObject $pf -Property @{InitialSize = 20480; MaximumSize = 20480}
+          } else {
+            New-CimInstance -ClassName Win32_PageFileSetting -Property @{Name = 'C:\pagefile.sys'; InitialSize = 20480; MaximumSize = 20480} | Out-Null
+          }
+          Write-Output "pagefile configured: 20480 MB"
+          Get-CimInstance Win32_PageFileSetting | Select-Object Name, InitialSize, MaximumSize | Format-List
 
       - name: Install CUDA 12.8 (official installer)
         shell: pwsh
         run: |
           $root = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA"
           if (Test-Path $root) { Write-Output "CUDA already present, skip."; exit 0 }
-
           $url = "https://developer.download.nvidia.com/compute/cuda/12.8.0/local_installers/cuda_12.8.0_571.96_windows.exe"
           $exe = Join-Path $env:RUNNER_TEMP "cuda_installer.exe"
           Write-Output "downloading 3.2 GB installer..."
           curl.exe -L --retry 3 --retry-delay 3 --fail -o $exe $url
           if (-not (Test-Path $exe)) { throw "CUDA installer download failed" }
-          Write-Output ("installer: " + [math]::Round((Get-Item $exe).Length/1MB,1) + " MB")
-
-          Write-Output "silent install, takes 5-15 min..."
           $p = Start-Process -FilePath $exe -ArgumentList '-s' -Wait -PassThru -NoNewWindow
           Write-Output "installer exit code: $($p.ExitCode)"
-
-          if (-not (Test-Path $root)) { throw "CUDA install failed, directory not created" }
+          if (-not (Test-Path $root)) { throw "CUDA install failed" }
           Get-ChildItem $root | Select-Object -ExpandProperty Name
           Remove-Item $exe -Force -ErrorAction SilentlyContinue
 
@@ -66,19 +70,12 @@ jobs:
           Write-Output "selected: $($dir.FullName) ($ver)"
           $nv = Join-Path $dir.FullName "bin\nvcc.exe"
           if (Test-Path $nv) { & $nv --version }
-          if ($ver -lt [version]"12.8") { throw "CUDA $ver is too old for sm_120 (RTX 50 needs >= 12.8)" }
+          if ($ver -lt [version]"12.8") { throw "CUDA $ver too old for sm_120" }
           "CUDA_PATH=$($dir.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Join-Path $dir.FullName "bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
-
-          Write-Output "=== CUDA VS integration ==="
           $props = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022\*\MSBuild\Microsoft\VC\v170\BuildCustomizations" -Filter "CUDA*.props" -ErrorAction SilentlyContinue
-          if ($props) {
-            $props | Select-Object -ExpandProperty Name
-            "USE_VS_GEN=true" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          } else {
-            Write-Output "no CUDA props found -> will fall back to Ninja"
-            "USE_VS_GEN=false" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          }
+          if ($props) { "USE_VS_GEN=true" | Out-File -FilePath $env:GITHUB_ENV -Append; Write-Output "VS integration: OK" }
+          else { "USE_VS_GEN=false" | Out-File -FilePath $env:GITHUB_ENV -Append; Write-Output "VS integration: missing, use Ninja" }
 
       - name: Setup MSVC
         uses: ilammy/msvc-dev-cmd@v1
@@ -90,8 +87,8 @@ jobs:
         run: |
           git clone --depth 1 --recursive https://github.com/ikawrakow/ik_llama.cpp
           cd ik_llama.cpp
-          Write-Output "UPSTREAM_COMMIT=$(git rev-parse --short HEAD)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          Write-Output "BUILD_TIME=$(Get-Date -Format 'yyyy-MM-dd HH:mm')" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Output "UPSTREAM_COMMIT=$(git rev-parse --short HEAD)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Output "BUILD_TIME=$(Get-Date -Format 'yyyy-MM-dd HH:mm')" | Out-File -FilePath $env:GITHUB_ENV -Append
           git log -1 --oneline
 
       - name: Configure
@@ -106,30 +103,42 @@ jobs:
             '-DLLAMA_CURL=OFF',
             '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded',
             '-DCMAKE_CUDA_ARCHITECTURES=120',
-            '-DCMAKE_BUILD_TYPE=Release'
+            '-DCMAKE_BUILD_TYPE=Release',
+            '-DCMAKE_CUDA_FLAGS=-Xcompiler /bigobj -Xcudafe --diag_suppress=177,186'
           )
           if ($env:USE_VS_GEN -eq 'true') {
-            Write-Output ">>> using Visual Studio 17 2022 generator"
+            Write-Output ">>> generator: Visual Studio 17 2022"
             cmake -B build -G "Visual Studio 17 2022" -A x64 @common
           } else {
-            Write-Output ">>> using Ninja generator with allow-unsupported-compiler"
-            cmake -B build -G Ninja @common "-DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler"
+            Write-Output ">>> generator: Ninja"
+            cmake -B build -G Ninja @common
           }
-          if ($LASTEXITCODE -ne 0) { throw "CMake configure failed with exit code $LASTEXITCODE" }
+          if ($LASTEXITCODE -ne 0) { throw "Configure failed: $LASTEXITCODE" }
 
       - name: Build
         shell: pwsh
         run: |
           cd ik_llama.cpp
-          cmake --build build --config Release -j 8
-          if ($LASTEXITCODE -ne 0) { throw "Build failed with exit code $LASTEXITCODE" }
+          Write-Output ">>> building with -j 2 (FA_ALL_QUANTS=ON needs the headroom)"
+          cmake --build build --config Release -j 2 2>&1 | Tee-Object -FilePath build.log
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            Write-Output "================ ERROR LINES ================"
+            Select-String -Path build.log -Pattern "error|fatal|internal compiler error|MSB6006|LNK[0-9]|C1[0-9]{3}|out of heap|out of memory|killed" |
+              Select-Object -Last 50 |
+              ForEach-Object { Write-Output $_.Line }
+            Write-Output "================ TAIL 60 LINES ================"
+            Get-Content build.log -Tail 60
+            Write-Output "============================================="
+            throw "Build failed with exit code $code"
+          }
 
       - name: Stage and package
         shell: pwsh
         run: |
           $candidates = @("ik_llama.cpp\build\bin\Release", "ik_llama.cpp\build\bin")
           $bin = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-          if (-not $bin) { throw "No bin directory produced - build failed" }
+          if (-not $bin) { throw "No bin directory produced" }
           Write-Output "bin: $bin"
           $out = "pkg"
           New-Item -ItemType Directory -Force -Path $out | Out-Null
@@ -143,10 +152,19 @@ jobs:
           }
           $zip = "ik_llama-cuda-win-$env:UPSTREAM_COMMIT.zip"
           Compress-Archive -Path "$out\*" -DestinationPath $zip -Force
-          "ZIP=$zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "ZIP=$zip" | Out-File -FilePath $env:GITHUB_ENV -Append
           Write-Output ("package size: " + [math]::Round((Get-Item $zip).Length/1MB,1) + " MB")
 
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: ik_llama.cpp/build.log
+          if-no-files-found: ignore
+
       - name: Upload artifact
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: ik_llama-cuda-win
