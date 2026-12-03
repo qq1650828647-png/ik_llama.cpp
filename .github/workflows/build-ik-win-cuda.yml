@@ -30,26 +30,29 @@ jobs:
           if (Test-Path "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA") {
             Get-ChildItem "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA" | Select-Object -ExpandProperty Name
           } else { Write-Output "not present" }
+          Write-Output "=== free space ==="
+          Get-PSDrive C | Select-Object @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}
 
-      - name: Install CUDA toolkit
+      - name: Install CUDA 12.8 (official installer)
         shell: pwsh
         run: |
           $root = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA"
-          if (Test-Path $root) {
-            Write-Output "CUDA already present, skip install."
-            exit 0
-          }
-          $versions = @('12.8.0', '12.8.1', '12.9.0', '12.9.1')
-          foreach ($v in $versions) {
-            Write-Output ">>> trying choco cuda $v"
-            choco install cuda --version=$v -y --no-progress --ignore-checksums
-            if (Test-Path $root) {
-              Write-Output ">>> installed $v"
-              break
-            }
-            Write-Output ">>> $v failed, next candidate"
-          }
-          if (-not (Test-Path $root)) { throw "All choco cuda candidates failed. Check the log above for choco output." }
+          if (Test-Path $root) { Write-Output "CUDA already present, skip."; exit 0 }
+
+          $url = "https://developer.download.nvidia.com/compute/cuda/12.8.0/local_installers/cuda_12.8.0_571.96_windows.exe"
+          $exe = Join-Path $env:RUNNER_TEMP "cuda_installer.exe"
+          Write-Output "downloading 3.2 GB installer..."
+          curl.exe -L --retry 3 --retry-delay 3 --fail -o $exe $url
+          if (-not (Test-Path $exe)) { throw "CUDA installer download failed" }
+          Write-Output ("installer: " + [math]::Round((Get-Item $exe).Length/1MB,1) + " MB")
+
+          Write-Output "silent install, this takes 5-15 minutes..."
+          $p = Start-Process -FilePath $exe -ArgumentList '-s' -Wait -PassThru -NoNewWindow
+          Write-Output "installer exit code: $($p.ExitCode)"
+
+          if (-not (Test-Path $root)) { throw "CUDA install failed, directory not created" }
+          Get-ChildItem $root | Select-Object -ExpandProperty Name
+          Remove-Item $exe -Force -ErrorAction SilentlyContinue
 
       - name: Locate CUDA and check version
         shell: pwsh
