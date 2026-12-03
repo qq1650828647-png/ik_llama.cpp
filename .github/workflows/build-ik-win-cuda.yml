@@ -1,6 +1,4 @@
 name: Build ik_llama.cpp Windows CUDA (sm_120)
-permissions:
-  contents: write
 
 on:
   workflow_dispatch:
@@ -8,38 +6,67 @@ on:
     paths:
       - '.github/workflows/build-ik-win-cuda.yml'
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: windows-latest
     timeout-minutes: 120
 
     steps:
-      - name: Checkout repo
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup MSVC x64
+      - name: Report environment
+        shell: pwsh
+        run: |
+          Write-Output "=== OS ==="
+          (Get-CimInstance Win32_OperatingSystem).Caption
+          Write-Output "=== Visual Studio ==="
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) { & $vswhere -latest -products * -property installationVersion }
+          Write-Output "=== CUDA dirs ==="
+          $root = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA"
+          if (Test-Path $root) { Get-ChildItem $root -Directory | Select-Object -ExpandProperty Name } else { Write-Output "no CUDA dir" }
+          Write-Output "=== nvcc ==="
+          $nv = Get-ChildItem $root -Recurse -Filter nvcc.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($nv) { & $nv.FullName --version } else { Write-Output "nvcc not found" }
+
+      - name: Locate CUDA and check version
+        shell: pwsh
+        run: |
+          $root = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA"
+          if (-not (Test-Path $root)) { throw "Runner has no CUDA toolkit. Need manual install." }
+          $dir = Get-ChildItem $root -Directory | Sort-Object { [version]($_.Name -replace '^v','') } -Descending | Select-Object -First 1
+          $ver = [version]($dir.Name -replace '^v','')
+          Write-Output "selected: $($dir.FullName) ($ver)"
+          if ($ver -lt [version]"12.8") {
+            throw "CUDA $ver is too old for sm_120. Need >= 12.8 (RTX 50 series)."
+          }
+          "CUDA_PATH=$($dir.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "$($dir.FullName)\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Setup MSVC
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: amd64
-
-      - name: Install CUDA 12.8
-        uses: NVIDIA/cuda-installer@v1
-        with:
-          cuda: "12.8"
-          sub-packages: "toolkit"
 
       - name: Clone ik_llama.cpp
         shell: pwsh
         run: |
           git clone --depth 1 --recursive https://github.com/ikawrakow/ik_llama.cpp
           cd ik_llama.cpp
+          Write-Output "UPSTREAM_COMMIT=$(git rev-parse --short HEAD)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Output "BUILD_TIME=$(Get-Date -Format 'yyyy-MM-dd HH:mm')" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           git log -1 --oneline
 
-      - name: CMake Configure
+      - name: Configure
         shell: pwsh
         run: |
           cd ik_llama.cpp
-          cmake -B build -G "Visual Studio 17 2022" -A x64 `
+          Write-Output "CUDA_PATH=$env:CUDA_PATH"
+          cmake -B build -A x64 `
             -DGGML_CUDA=ON `
             -DGGML_NATIVE=OFF `
             -DGGML_CUDA_FA_ALL_QUANTS=ON `
@@ -52,14 +79,16 @@ jobs:
         shell: pwsh
         run: |
           cd ik_llama.cpp
-          cmake --build build --config Release -j $env:NUMBER_OF_PROCESSORS
+          cmake --build build --config Release -j 8
 
-      - name: Package
+      - name: Stage and package
         shell: pwsh
         run: |
-          $bin = "ik_llama.cpp\build\bin\Release"
-          if (-not (Test-Path $bin)) { throw "bin 目录不存在" }
-          $out = "ik_llama-cuda-win"
+          $candidates = @("ik_llama.cpp\build\bin\Release", "ik_llama.cpp\build\bin")
+          $bin = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $bin) { throw "No bin directory produced - build failed" }
+          Write-Output "bin: $bin"
+          $out = "pkg"
           New-Item -ItemType Directory -Force -Path $out | Out-Null
           Copy-Item "$bin\*.exe" $out -ErrorAction SilentlyContinue
           Copy-Item "$bin\*.dll" $out -ErrorAction SilentlyContinue
@@ -69,21 +98,33 @@ jobs:
             Copy-Item "$cb\cublas64_*.dll"   $out -ErrorAction SilentlyContinue
             Copy-Item "$cb\cublasLt64_*.dll" $out -ErrorAction SilentlyContinue
           }
-          $sha = git -C ik_llama.cpp rev-parse --short HEAD
-          $zipName = "ik_llama-cuda-win-$sha.zip"
-          Compress-Archive -Path "$out\*" -DestinationPath $zipName -Force
-          echo "ZIP=$zipName" | Out-File -FilePath $env:GITHUB_ENV -Append
+          $zip = "ik_llama-cuda-win-$env:UPSTREAM_COMMIT.zip"
+          Compress-Archive -Path "$out\*" -DestinationPath $zip -Force
+          "ZIP=$zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Output ("package size: " + [math]::Round((Get-Item $zip).Length/1MB,1) + " MB")
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: ik_llama-cuda-win
           path: ${{ env.ZIP }}
+          retention-days: 14
 
-      - name: Release
+      - name: Publish to Release
+        if: success()
         uses: softprops/action-gh-release@v2
         with:
           tag_name: win-cuda-latest
-          name: ik_llama.cpp Windows CUDA build
+          name: ik_llama.cpp Windows CUDA (latest)
+          body: |
+            Windows x64 build with CUDA.
+
+            - upstream commit: `${{ env.UPSTREAM_COMMIT }}`
+            - CUDA arch: `sm_120` (RTX 50 series only)
+            - built at: ${{ env.BUILD_TIME }}
+            - run: #${{ github.run_number }}
+
+            Run: `llama-server.exe -m model.gguf -ngl 999 -fa on`
           files: ${{ env.ZIP }}
-          generate_release_notes: false
+          make_latest: true
+          fail_on_unmatched_files: true
