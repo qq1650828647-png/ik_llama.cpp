@@ -18,32 +18,21 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Report environment
+      - name: Probe memory limits
         shell: pwsh
         run: |
-          Write-Output "=== OS ==="
-          (Get-CimInstance Win32_OperatingSystem).Caption
-          Write-Output "=== CPU / RAM ==="
-          Write-Output ("cores=" + $env:NUMBER_OF_PROCESSORS + " ram_gb=" + [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory/1GB,1))
-          Write-Output "=== free space ==="
-          Get-PSDrive C | Select-Object @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}
-
-      - name: Expand pagefile to 20 GB
-        shell: pwsh
-        run: |
-          $cs = Get-CimInstance Win32_ComputerSystem
-          Write-Output ("auto_managed=" + $cs.AutomaticManagedPagefile)
-          if ($cs.AutomaticManagedPagefile) {
-            Set-CimInstance -InputObject $cs -Property @{AutomaticManagedPagefile = $false}
-          }
-          $pf = Get-CimInstance Win32_PageFileSetting -Filter "Name='C:\\pagefile.sys'" -ErrorAction SilentlyContinue
-          if ($pf) {
-            Set-CimInstance -InputObject $pf -Property @{InitialSize = 20480; MaximumSize = 20480}
-          } else {
-            New-CimInstance -ClassName Win32_PageFileSetting -Property @{Name = 'C:\pagefile.sys'; InitialSize = 20480; MaximumSize = 20480} | Out-Null
-          }
-          Write-Output "pagefile configured: 20480 MB"
-          Get-CimInstance Win32_PageFileSetting | Select-Object Name, InitialSize, MaximumSize | Format-List
+          $ramgb = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory/1GB, 1)
+          $commitgb = 0
+          $c = Get-Counter '\Memory\Commit Limit' -ErrorAction SilentlyContinue
+          if ($c) { $commitgb = [math]::Round($c.CounterSamples[0].CookedValue/1GB, 1) }
+          Write-Output "RAM=${ramgb}GB  commit_limit=${commitgb}GB  cores=$env:NUMBER_OF_PROCESSORS"
+          $reg = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management' -Name PagingFiles -ErrorAction SilentlyContinue).PagingFiles
+          Write-Output "paging_files_registry=$reg"
+          Get-PSDrive C | Select-Object @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}} | Format-List
+          # 页文件改动必须重启才生效，CI 内无法应用，所以只按现有提交上限决定并行度
+          if ($commitgb -ge 24) { $j = 4 } elseif ($commitgb -ge 12) { $j = 3 } else { $j = 2 }
+          Write-Output "BUILD_JOBS=$j"
+          "BUILD_JOBS=$j" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Install CUDA 12.8 (official installer)
         shell: pwsh
@@ -119,12 +108,39 @@ jobs:
         shell: pwsh
         run: |
           cd ik_llama.cpp
-          Write-Output ">>> building with -j 2 (FA_ALL_QUANTS=ON needs the headroom)"
-          cmake --build build --config Release -j 2 2>&1 | Tee-Object -FilePath build.log
-          $code = $LASTEXITCODE
+          $jobs = 2
+          if ($env:BUILD_JOBS) { $jobs = [int]$env:BUILD_JOBS }
+
+          # 阶段一：只编 CUDA 后端，单线程 —— FA_ALL_QUANTS 下 nvcc 峰值内存最高
+          Write-Output ">>> phase 1/2: ggml-cuda with -j 1"
+          cmake --build build --config Release --target ggml-cuda -j 1 2>&1 | Tee-Object -FilePath build_cuda.log
+          $c1 = $LASTEXITCODE
+          Write-Output ">>> phase 1 exit=$c1"
+
+          if ($c1 -ne 0) {
+            $missing = Select-String -Path build_cuda.log -Pattern 'MSB1009|target name|does not exist|Unknown target|No rule to make target' -Quiet
+            if ($missing) {
+              Write-Output ">>> target ggml-cuda not found, falling back to one full serial build"
+              $jobs = 1
+              $c1 = 0
+            }
+          }
+
+          # 阶段二：其余目标并行
+          if ($c1 -eq 0) {
+            Write-Output ">>> phase 2/2: remaining targets with -j $jobs"
+            cmake --build build --config Release -j $jobs 2>&1 | Tee-Object -FilePath build_rest.log
+            $code = $LASTEXITCODE
+          } else {
+            $code = $c1
+          }
+
+          if (Test-Path build_cuda.log) { Get-Content build_cuda.log | Set-Content build.log -Encoding utf8 }
+          if (Test-Path build_rest.log) { Get-Content build_rest.log | Add-Content build.log -Encoding utf8 }
+
           if ($code -ne 0) {
             Write-Output "================ ERROR LINES ================"
-            Select-String -Path build.log -Pattern "error|fatal|internal compiler error|MSB6006|LNK[0-9]|C1[0-9]{3}|out of heap|out of memory|killed" |
+            Select-String -Path build.log -Pattern "error|fatal|internal compiler error|MSB6006|LNK[0-9]|C1[0-9]{3}|out of heap|out of memory|killed|not enough" |
               Select-Object -Last 50 |
               ForEach-Object { Write-Output $_.Line }
             Write-Output "================ TAIL 60 LINES ================"
@@ -182,6 +198,7 @@ jobs:
 
             - upstream commit: `${{ env.UPSTREAM_COMMIT }}`
             - CUDA arch: `sm_120` (RTX 50 series only)
+            - FA_ALL_QUANTS: `ON` (quantized KV + -fa works)
             - built at: `${{ env.BUILD_TIME }}`
             - run: #${{ github.run_number }}
 
